@@ -111,6 +111,22 @@ dofile([[C:\path\to\cheatengine-mcp-bridge\MCP_Server\ce_mcp_bridge.lua]])
 
 Look for: `[MCP v12.0.0] MCP Server Listening on: CE_MCP_Bridge_v99`
 
+#### Silent startup (recommended)
+
+`File -> Execute Script` opens Cheat Engine's Lua Engine window and leaves it behind. To start the bridge with no extra window at all, drop a one-line loader into CE's autorun folder (`getAutorunPath()`, normally `C:\Program Files\Cheat Engine\autorun\`):
+
+```lua
+dofile([[C:\path\to\cheatengine-mcp-bridge\MCP_Server\ce_mcp_bridge.lua]])
+```
+
+CE executes every `.lua` file in that folder at startup. The bridge never calls `print()` — in CE that routes to the Lua Engine memo and creates that form — so diagnostics go to `%TEMP%\ce_mcp_bridge.log` (capped at 2 MB) and the state is shown as a label in CE's main window:
+
+| Label | Meaning |
+|---|---|
+| `MCP: listening` | pipe created, waiting for an MCP client |
+| `MCP: connected` | MCP client attached |
+| `MCP: stopped` | bridge stopped via `StopMCPBridge()` |
+
 ### 2. Configure MCP Client
 Add to your MCP configuration (e.g., `mcp_config.json`):
 ```json

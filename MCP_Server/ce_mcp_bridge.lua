@@ -38,8 +38,165 @@ local function toHexLow32(num)
     return num & 0xFFFFFFFF
 end
 
+-- ----------------------------------------------------------------------------
+-- SILENT LOGGING + IN-APP STATUS INDICATOR
+--
+-- Nothing here may call print(): in Cheat Engine, print() routes to the Lua
+-- Engine memo and materialises/showcases that form, which is exactly the
+-- dialog we do not want. Diagnostics go to a capped log file instead, and
+-- the connection state is shown as a label inside CE's own main window.
+-- ----------------------------------------------------------------------------
+
+local LOG_PATH = (os.getenv("TEMP") or "C:\\Windows\\Temp") .. "\\ce_mcp_bridge.log"
+local LOG_MAX_BYTES = 2 * 1024 * 1024
+local STATUS_LABEL_NAME = "MCPBridgeStatusLabel"
+
+local STATUS_TEXT = {
+    listening = "MCP: listening",
+    connected = "MCP: connected",
+    stopped   = "MCP: stopped",
+}
+
+-- Delphi TColor is stored as 0x00BBGGRR
+local STATUS_COLOR = {
+    listening = 0x000088C0,  -- amber
+    connected = 0x0000A000,  -- green
+    stopped   = 0x000000C0,  -- red
+}
+
 local function log(msg)
-    print("[MCP v" .. VERSION .. "] " .. msg)
+    local line = os.date("[%Y-%m-%d %H:%M:%S] ") .. "[MCP v" .. VERSION .. "] " .. msg .. "\r\n"
+    local f = io.open(LOG_PATH, "a+")
+    if not f then return end
+    local size = f:seek("end") or 0
+    if size > LOG_MAX_BYTES then
+        f:close()
+        f = io.open(LOG_PATH, "w")
+        if not f then return end
+    end
+    f:write(line)
+    f:close()
+end
+
+-- Returns true when the label is present and updated. All CE UI calls must
+-- happen on the main thread; callers are either main-thread code or a timer.
+local function setStatusLabel(state)
+    local mf
+    if not pcall(function() mf = getMainForm() end) or mf == nil then return false end
+
+    local lbl = rawget(_G, "MCPBridgeStatusLabel")
+
+    -- Drop a stale reference (e.g. the form was rebuilt) instead of failing.
+    if lbl ~= nil then
+        local alive = false
+        pcall(function() alive = (lbl.Caption ~= nil) end)
+        if not alive then lbl = nil end
+    end
+
+    if lbl == nil then
+        local host = mf
+        pcall(function() if mf.Panel4 ~= nil then host = mf.Panel4 end end)
+
+        pcall(function()
+            lbl = createLabel(host)
+            lbl.Name = STATUS_LABEL_NAME
+            lbl.Caption = STATUS_TEXT.stopped
+            lbl.Align = alRight
+            lbl.Width = 150
+            lbl.Transparent = true
+        end)
+
+        if lbl == nil then
+            -- Last resort: a label owned directly by the form.
+            pcall(function()
+                lbl = createLabel(mf)
+                lbl.Name = STATUS_LABEL_NAME
+                lbl.Width = 150
+                lbl.Transparent = true
+            end)
+        end
+        if lbl == nil then return false end
+
+        pcall(function() lbl.Layout = tlCenter end)
+        pcall(function() lbl.Font.Color = STATUS_COLOR[state] or 0 end)
+        _G.MCPBridgeStatusLabel = lbl
+    end
+
+    pcall(function() lbl.Caption = STATUS_TEXT[state] or state end)
+    pcall(function() lbl.Font.Color = STATUS_COLOR[state] or 0 end)
+    pcall(function() lbl.Visible = true end)
+    return true
+end
+
+local function stopStatusTimer()
+    if serverState.statusTimer then
+        pcall(function() serverState.statusTimer.destroy() end)
+        serverState.statusTimer = nil
+    end
+end
+
+-- Runs on the main thread (timer callback). Only touches UI on state change.
+local function refreshStatus()
+    local state = "stopped"
+    if serverState.running then
+        state = serverState.connected and "connected" or "listening"
+    end
+    if state ~= serverState.statusShown then
+        if setStatusLabel(state) then
+            serverState.statusShown = state
+            if not serverState.statusLogged then
+                serverState.statusLogged = true
+                log("Status indicator active: " .. state)
+            end
+        elseif not serverState.statusWarned then
+            serverState.statusWarned = true
+            log("Status indicator deferred (main form not ready)")
+        end
+    end
+end
+
+local function startStatusTimer()
+    stopStatusTimer()
+    local timer, timerOk = nil, false
+    pcall(function()
+        timer = createTimer(nil)
+        timer.Interval = 500
+        timer.OnTimer = function() pcall(refreshStatus) end
+        timerOk = true
+    end)
+    serverState.statusTimer = timer
+    log("Status timer created: " .. tostring(timerOk))
+    pcall(refreshStatus)
+end
+
+-- Autorun scripts run before CE's main VCL form is fully initialised, and a
+-- timer created that early may never tick (and getMainForm() may be nil).
+-- Retry the whole setup once the main form exists / is first shown.
+local function installStatusHooks()
+    if rawget(_G, "MCPStatusHooksInstalled") then return end
+    _G.MCPStatusHooksInstalled = true
+
+    pcall(function()
+        local mf = getMainForm()
+        if mf ~= nil and mf.registerFirstShowCallback ~= nil then
+            mf.registerFirstShowCallback(function() pcall(startStatusTimer) end)
+        end
+    end)
+
+    -- Fallback for the case where even getMainForm() is unavailable at load.
+    pcall(function()
+        registerFormAddNotification(function(form)
+            if form ~= nil and form.ClassName == "TMainForm" then
+                pcall(function()
+                    if form.registerFirstShowCallback ~= nil then
+                        form.registerFirstShowCallback(function() pcall(startStatusTimer) end)
+                    else
+                        pcall(startStatusTimer)
+                    end
+                end)
+            end
+        end)
+    end)
 end
 
 -- Universal 32/64-bit architecture helper
@@ -6100,7 +6257,11 @@ function StopMCPBridge()
     
     -- CRITICAL: Cleanup all zombie resources (breakpoints, DBVM watches, scans)
     cleanupZombieState()
-    
+
+    stopStatusTimer()
+    serverState.statusShown = nil
+    pcall(function() setStatusLabel("stopped") end)
+
     log("Server Stopped")
 end
 
@@ -6121,6 +6282,9 @@ function StartMCPBridge()
     log("Architecture: Threaded I/O + Synchronized Execution")
     log("Cleanup: Zombie Prevention Active")
     log("===========================================")
+
+    startStatusTimer()
+    installStatusHooks()
 end
 
 -- Auto-start
